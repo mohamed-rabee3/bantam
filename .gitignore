@@ -1,0 +1,6 @@
+llama.cpp/
+models/
+logs/
+scripts/vram_hog
+__pycache__/
+*.pyc

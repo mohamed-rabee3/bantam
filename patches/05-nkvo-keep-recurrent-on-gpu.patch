@@ -1,0 +1,90 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 54b30f8..f37a9ea 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -314,6 +314,11 @@ llama_context::llama_context(
+     // only the indexer models build this mask, skip the probe for the others
+     cparams.fused_top_k_mask = true;
+     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
++    // diagnostic (patch 05): LLAMA_NO_FUSED_TOP_K_MASK=1 builds the sparse-attention mask with plain ops
++    if (getenv("LLAMA_NO_FUSED_TOP_K_MASK")) {
++        cparams.fused_top_k_mask = false;
++        cparams.auto_ftkm        = false;
++    }
+ 
+     // with causal attention, the batch size is limited by the context size
+     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
+@@ -3287,6 +3292,12 @@ llm_graph_cb llama_context::graph_get_cb() const {
+             ggml_set_name(cur, name);
+         }
+ 
++        // patch 05: with the KV cache in host memory, the QSA gather of a small ubatch (decode) runs where the cache is:
++        // op offload would otherwise copy the whole K/V cache to the GPU for every token to gather ~2K rows there
++        if (!cparams.offload_kqv && ubatch.n_tokens < 32 && backend_cpu && strncmp(name, "qsa_gather", 10) == 0) {
++            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend_cpu);
++        }
++
+         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
+         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
+         // FIXME: fix in ggml_backend_sched
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d59..c61cd3e 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -66,7 +66,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+ 
+         return new llama_kv_cache(
+-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
++            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload || llama_nkvo_keep_gpu("idx"), unified,
+             kv_size, n_seq_max, n_swa, swa_type,
+             nullptr, filter_idx, nullptr, nullptr, "idx_");
+     }()) {}
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index a93e256..15ee537 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -4,6 +4,20 @@
+ #include "llama-model.h"
+ #include "llama-context.h"
+ 
++#include <cstdlib>
++#include <cstring>
++
++// with the KV cache in host memory (-nkvo), keep parts of the hybrid memory on the GPU anyway (patch 05):
++// LLAMA_NKVO_KEEP_GPU is a list of "rs" (the recurrent state, a few dozen MiB) and "idx" (the sparse-attention indexer
++// key cache, ~1.4 KiB/token at q4_0 for qwen4exp), default "rs,idx" ("none" = everything in host memory, upstream).
++// The recurrent state in host memory moves every delta-net layer's state update to the CPU and splits the decode graph
++// ~8x more often (336 vs 42 splits for qwen4exp); an indexer cache in host memory is copied to the GPU every token by
++// op offload (qwen4exp at 64K: 5.4 t/s vs 18.4 with both on the GPU)
++bool llama_nkvo_keep_gpu(const char * part) {
++    const char * e = getenv("LLAMA_NKVO_KEEP_GPU");
++    return strstr(e ? e : "rs,idx", part) != nullptr;
++}
++
+ //
+ // llama_memory_hybrid
+ //
+@@ -57,7 +71,7 @@ llama_memory_hybrid::llama_memory_hybrid(
+         no_alloc,
+         type_r,
+         type_s,
+-        offload,
++        offload || llama_nkvo_keep_gpu("rs"),
+         rs_size,
+         n_seq_max,
+         n_rs_seq,
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index b4df21f..4a0083a 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -9,6 +9,9 @@
+ #include <memory>
+ #include <vector>
+ 
++// patch 05: parts of the hybrid memory that stay on the GPU with -nkvo ("rs", "idx"), see llama-memory-hybrid.cpp
++bool llama_nkvo_keep_gpu(const char * part);
++
+ //
+ // llama_memory_hybrid
+ //

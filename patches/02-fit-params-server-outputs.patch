@@ -1,0 +1,28 @@
+diff --git a/tools/fit-params/fit-params.cpp b/tools/fit-params/fit-params.cpp
+index 99082e5..8eade44 100644
+--- a/tools/fit-params/fit-params.cpp
++++ b/tools/fit-params/fit-params.cpp
+@@ -4,6 +4,7 @@
+ #include "common.h"
+ #include "fit.h"
+ #include "log.h"
++#include "speculative.h"
+ 
+ #include <cinttypes>
+ 
+@@ -26,6 +27,15 @@ int llama_fit_params(int argc, char ** argv) {
+     llama_backend_init();
+     llama_numa_init(params.numa);
+ 
++    // reserve the logits like llama-server does (one output row per sequence, plus draft tokens), not one per
++    // ubatch token: with a 248K vocab the latter alone is ~1.9 GiB at -ub 2048 and dwarfs the real compute buffer
++    if (params.n_outputs_max == 0) {
++        const auto lim = common_speculative_get_output_limits(params.n_batch, params.n_parallel,
++                common_speculative_n_max(&params.speculative));
++        params.n_outputs_max         = lim.total;
++        params.n_outputs_max_per_seq = lim.per_seq;
++    }
++
+     auto mparams = common_model_params_to_llama(params);
+     auto cparams = common_context_params_to_llama(params);
+ 
